@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arkadaş Sesli</title>
+<style>
+  :root { --bg:#1e1f22; --panel:#2b2d31; --text:#f2f3f5; --muted:#949ba4; --accent:#5865f2; --red:#ed4245; --green:#23a559; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text); font:16px system-ui, sans-serif; }
+  .card { width:min(440px, 92vw); background:var(--panel); border-radius:14px; padding:28px; }
+  h1 { margin:0 0 18px; font-size:22px; }
+  input { width:100%; padding:12px 14px; border-radius:8px; border:1px solid #1e1f22; background:#1e1f22; color:var(--text); font-size:16px; }
+  button { cursor:pointer; border:0; border-radius:8px; padding:12px 16px; font-size:15px; color:#fff; background:var(--accent); }
+  button:hover { filter:brightness(1.1); }
+  #join { width:100%; margin-top:12px; }
+  #err { color:var(--red); min-height:20px; margin:10px 0 0; font-size:14px; }
+  #room { display:none; }
+  ul { list-style:none; padding:0; margin:0 0 18px; display:grid; gap:8px; }
+  li { display:flex; align-items:center; gap:12px; padding:10px 12px; background:#1e1f22; border-radius:10px; border:2px solid transparent; }
+  li.speaking { border-color:var(--green); }
+  .avatar { width:36px; height:36px; border-radius:50%; background:var(--accent); display:grid; place-items:center; font-weight:700; }
+  .name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .icons { color:var(--red); font-size:18px; }
+  .controls { display:flex; gap:10px; }
+  .controls button { flex:1; background:#404249; }
+  .controls button.off { background:var(--red); }
+  .controls #leave { flex:0 0 auto; background:#404249; }
+  .hint { color:var(--muted); font-size:13px; margin-top:14px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div id="login">
+    <h1>🎧 Arkadaş Sesli</h1>
+    <input id="name" maxlength="20" placeholder="Adın" autocomplete="off" autofocus>
+    <button id="join">Odaya Katıl</button>
+    <p id="err"></p>
+  </div>
+
+  <div id="room">
+    <h1>🎧 Sesli Oda</h1>
+    <ul id="users"></ul>
+    <div class="controls">
+      <button id="mic">🎤 Mikrofon</button>
+      <button id="deaf">🎧 Kulaklık</button>
+      <button id="leave">Çık</button>
+    </div>
+    <p class="hint">Kulaklığı kapatırsan kimseyi duymazsın ve mikrofonun da kapanır.</p>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
+
+let ws, myId, myName, stream;
+let muted = false, deafened = false, micWasOnBeforeDeafen = true;
+const users = new Map(); // id -> {name, muted, deafened, pc, audio, speaking, chain}
+let audioCtx;
+
+$("name").value = localStorage.getItem("name") || "";
+$("name").addEventListener("keydown", (e) => e.key === "Enter" && $("join").click());
+$("join").onclick = join;
+$("mic").onclick = () => { if (deafened) return; setMuted(!muted); };
+$("deaf").onclick = () => setDeafened(!deafened);
+$("leave").onclick = () => location.reload();
+
+async function join() {
+  myName = $("name").value.trim();
+  if (!myName) return ($("err").textContent = "Bir isim yaz.");
+  localStorage.setItem("name", myName);
+  $("err").textContent = "";
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch {
+    return ($("err").textContent = "Mikrofon izni gerekli (HTTPS veya localhost olmalı).");
+  }
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  watchLevel(stream, (s) => setSpeaking("me", s));
+
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host);
+  ws.onopen = () => ws.send(JSON.stringify({ type: "join", name: myName }));
+  ws.onmessage = (e) => onMessage(JSON.parse(e.data));
+  ws.onclose = () => { if (myId) { alert("Bağlantı koptu."); location.reload(); } };
+}
+
+const sendWS = (m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+
+async function onMessage(m) {
+  if (m.type === "full") { $("err").textContent = "Oda dolu."; ws.close(); return; }
+  if (m.type === "welcome") {
+    myId = m.id;
+    $("login").style.display = "none";
+    $("room").style.display = "block";
+    users.set("me", { name: myName + " (sen)", muted, deafened });
+    for (const p of m.peers) { addPeer(p); callPeer(p.id); } // yeni gelen herkesi arar
+    render();
+  } else if (m.type === "peer-joined") {
+    addPeer(m); // karşı taraf bizi arayacak
+    render();
+  } else if (m.type === "peer-left") {
+    removePeer(m.id);
+  } else if (m.type === "state") {
+    const u = users.get(m.id);
+    if (u) { u.muted = m.muted; u.deafened = m.deafened; render(); }
+  } else if (m.type === "signal") {
+    handleSignal(m.from, m.data);
+  }
+}
+
+function addPeer(p) {
+  const audio = new Audio();
+  audio.autoplay = true;
+  audio.muted = deafened;
+  users.set(p.id, { name: p.name, muted: !!p.muted, deafened: !!p.deafened, pc: null, audio, chain: Promise.resolve() });
+}
+
+function makePC(id) {
+  const u = users.get(id);
+  const pc = new RTCPeerConnection(ICE);
+  u.pc = pc;
+  stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+  pc.onicecandidate = (e) => e.candidate && sendWS({ type: "signal", to: id, data: { candidate: e.candidate } });
+  pc.ontrack = (e) => {
+    u.audio.srcObject = e.streams[0];
+    u.audio.play().catch(() => {});
+    watchLevel(e.streams[0], (s) => setSpeaking(id, s));
+  };
+  return pc;
+}
+
+async function callPeer(id) {
+  const pc = makePC(id);
+  await pc.setLocalDescription(await pc.createOffer());
+  sendWS({ type: "signal", to: id, data: { sdp: pc.localDescription } });
+}
+
+function handleSignal(from, data) {
+  const u = users.get(from);
+  if (!u) return;
+  // Mesajları sırayla işle (ICE adayları SDP'den önce işlenmesin)
+  u.chain = u.chain.then(async () => {
+    try {
+      if (data.sdp) {
+        const pc = u.pc || makePC(from);
+        await pc.setRemoteDescription(data.sdp);
+        if (data.sdp.type === "offer") {
+          await pc.setLocalDescription(await pc.createAnswer());
+          sendWS({ type: "signal", to: from, data: { sdp: pc.localDescription } });
+        }
+      } else if (data.candidate && u.pc) {
+        await u.pc.addIceCandidate(data.candidate);
+      }
+    } catch (err) { console.warn(err); }
+  });
+}
+
+function removePeer(id) {
+  const u = users.get(id);
+  if (!u) return;
+  u.pc && u.pc.close();
+  u.audio.srcObject = null;
+  users.delete(id);
+  render();
+}
+
+function setMuted(v) {
+  muted = v;
+  stream.getAudioTracks().forEach((t) => (t.enabled = !muted));
+  pushState();
+}
+
+function setDeafened(v) {
+  deafened = v;
+  for (const [id, u] of users) if (id !== "me") u.audio.muted = deafened;
+  if (deafened) { micWasOnBeforeDeafen = !muted; setMuted(true); }
+  else if (micWasOnBeforeDeafen) setMuted(false);
+  pushState();
+}
+
+function pushState() {
+  const me = users.get("me");
+  me.muted = muted; me.deafened = deafened;
+  sendWS({ type: "state", muted, deafened });
+  render();
+}
+
+// Konuşan kişinin etrafında yeşil çerçeve
+function watchLevel(s, cb) {
+  const an = audioCtx.createAnalyser();
+  an.fftSize = 512;
+  audioCtx.createMediaStreamSource(s).connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  let last = false;
+  setInterval(() => {
+    an.getByteTimeDomainData(buf);
+    let max = 0;
+    for (const v of buf) max = Math.max(max, Math.abs(v - 128));
+    const on = max > 12;
+    if (on !== last) { last = on; cb(on); }
+  }, 150);
+}
+
+function setSpeaking(id, on) {
+  const u = users.get(id);
+  if (!u) return;
+  u.speaking = on && !(id === "me" && muted);
+  render();
+}
+
+function render() {
+  $("users").innerHTML = "";
+  for (const [id, u] of users) {
+    const li = document.createElement("li");
+    if (u.speaking) li.className = "speaking";
+    const av = document.createElement("div");
+    av.className = "avatar";
+    av.textContent = u.name.trim()[0].toUpperCase();
+    const nm = document.createElement("div");
+    nm.className = "name";
+    nm.textContent = u.name;
+    const ic = document.createElement("div");
+    ic.className = "icons";
+    ic.textContent = (u.muted ? "🔇" : "") + (u.deafened ? " 🎧❌" : "");
+    li.append(av, nm, ic);
+    $("users").append(li);
+  }
+  $("mic").classList.toggle("off", muted);
+  $("mic").textContent = muted ? "🔇 Mikrofon Kapalı" : "🎤 Mikrofon";
+  $("deaf").classList.toggle("off", deafened);
+  $("deaf").textContent = deafened ? "🎧 Kulaklık Kapalı" : "🎧 Kulaklık";
+}
+</script>
+</body>
+</html>
