@@ -40,6 +40,14 @@
   .menu button:hover { background:#2b2d31; filter:none; }
   .menu button.sel { color:#8ea1ff; }
   .menu .empty { color:var(--muted); font-size:13px; padding:8px 10px; }
+  .switches { display:flex; flex-wrap:wrap; gap:8px 22px; margin-top:16px; }
+  .sw { display:flex; align-items:center; gap:9px; font-size:14px; cursor:pointer; user-select:none; }
+  .sw input { position:absolute; opacity:0; pointer-events:none; }
+  .sw .track { position:relative; width:38px; height:22px; border-radius:11px; background:#4e5058; transition:background .15s; flex:none; }
+  .sw .track::after { content:""; position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background:#fff; transition:transform .15s; }
+  .sw input:checked + .track { background:var(--green); }
+  .sw input:checked + .track::after { transform:translateX(16px); }
+  .sw input:focus-visible + .track { outline:2px solid var(--accent); outline-offset:2px; }
   .hint { color:var(--muted); font-size:13px; margin-top:14px; }
 </style>
 </head>
@@ -62,6 +70,10 @@
       <div class="split"><button id="mic" class="main">🎤 Mikrofon</button><button id="micarrow" class="arrow" title="Mikrofon seç">▾</button></div>
       <div class="split"><button id="deaf" class="main">🎧 Kulaklık</button><button id="outarrow" class="arrow" title="Kulaklık seç">▾</button></div>
       <button id="leave">Çık</button>
+    </div>
+    <div class="switches">
+      <label class="sw"><input type="checkbox" id="noisesw"><span class="track"></span>Gürültü engelleme</label>
+      <label class="sw"><input type="checkbox" id="echosw"><span class="track"></span>Yankı engelleme</label>
     </div>
     <p class="hint">Kulaklığı kapatırsan kimseyi duymazsın ve mikrofonun da kapanır. Kişilerin altındaki çubukla her birinin sesini ayrı ayarlayabilirsin.</p>
   </div>
@@ -89,7 +101,13 @@ $("join").onclick = join;
 $("mic").onclick = () => { if (deafened) return; setMuted(!muted); };
 $("deaf").onclick = () => setDeafened(!deafened);
 $("leave").onclick = () => { leaving = true; location.reload(); };
-$("micarrow").onclick = (e) => { e.stopPropagation(); toggleMenu("mic"); };
+$("noisesw").checked = noiseOn;
+$("echosw").checked = echoOn;
+$("noisesw").onchange = () => { noiseOn = $("noisesw").checked; safeSet("noise", noiseOn ? "1" : "0"); restartMic(); };
+$("echosw").onchange = () => { echoOn = $("echosw").checked; safeSet("echo", echoOn ? "1" : "0"); restartMic(); };
+// Yeni ses işleme ayarıyla aynı mikrofonu yeniden başlat (konuşma kesilmez)
+function restartMic() { switchMic(stream.getAudioTracks()[0].getSettings().deviceId); }
+$("micarrow").onclick =(e) => { e.stopPropagation(); toggleMenu("mic"); };
 $("outarrow").onclick = (e) => { e.stopPropagation(); toggleMenu("out"); };
 document.addEventListener("click", closeMenus);
 document.addEventListener("keydown", (e) => e.key === "Escape" && closeMenus());
@@ -302,27 +320,6 @@ async function toggleMenu(kind) {
       };
       menu.append(b);
     });
-  }
-  if (kind === "mic") {
-    const t2 = document.createElement("div");
-    t2.className = "title";
-    t2.textContent = "Ses işleme";
-    menu.append(t2);
-    const addToggle = (label, get, set) => {
-      const b = document.createElement("button");
-      const paint = () => { b.textContent = (get() ? "✓ " : "✗ ") + label + (get() ? " açık" : " kapalı"); b.className = get() ? "sel" : ""; };
-      paint();
-      b.onclick = (e) => {
-        e.stopPropagation(); // liste açık kalsın
-        set(!get());
-        paint();
-        const cur = stream.getAudioTracks()[0].getSettings().deviceId;
-        switchMic(cur); // yeni ayarla mikrofonu yeniden başlat
-      };
-      menu.append(b);
-    };
-    addToggle("Gürültü engelleme", () => noiseOn, (v) => { noiseOn = v; safeSet("noise", v ? "1" : "0"); });
-    addToggle("Yankı engelleme", () => echoOn, (v) => { echoOn = v; safeSet("echo", v ? "1" : "0"); });
   }
   menu.classList.add("open");
 }
