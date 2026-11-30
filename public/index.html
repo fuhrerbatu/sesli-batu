@@ -48,6 +48,15 @@
   .sw input:checked + .track { background:var(--green); }
   .sw input:checked + .track::after { transform:translateX(16px); }
   .sw input:focus-visible + .track { outline:2px solid var(--accent); outline-offset:2px; }
+  .sens { margin-top:18px; padding-top:14px; border-top:1px solid #3a3c42; }
+  .sens-head { display:flex; justify-content:space-between; align-items:center; font-size:14px; margin-bottom:10px; }
+  .meter { height:8px; border-radius:4px; background:#1e1f22; overflow:hidden; }
+  .meter .fill { height:100%; width:0; background:#6b6f78; transition:width .06s linear; }
+  .meter .fill.open { background:var(--green); }
+  .thr { width:100%; margin:6px 0 0; accent-color:var(--accent); }
+  .thr:disabled { opacity:.55; }
+  .sens-foot { display:flex; justify-content:space-between; gap:8px; color:var(--muted); font-size:12px; }
+  .sens-foot #thrval { color:var(--text); }
   .hint { color:var(--muted); font-size:13px; margin-top:14px; }
 </style>
 </head>
@@ -75,6 +84,15 @@
       <label class="sw"><input type="checkbox" id="noisesw"><span class="track"></span>Gürültü engelleme</label>
       <label class="sw"><input type="checkbox" id="echosw"><span class="track"></span>Yankı engelleme</label>
     </div>
+    <div class="sens" id="sens">
+      <div class="sens-head">
+        <span>Giriş hassasiyeti</span>
+        <label class="sw"><input type="checkbox" id="autosw"><span class="track"></span>Otomatik</label>
+      </div>
+      <div class="meter"><div class="fill" id="meterfill"></div></div>
+      <input type="range" id="thr" class="thr" min="-90" max="-10" step="1" value="-50">
+      <div class="sens-foot"><span>Hassas (kısık sesleri alır)</span><span id="thrval"></span><span>Az hassas</span></div>
+    </div>
     <p class="hint">Kulaklığı kapatırsan kimseyi duymazsın ve mikrofonun da kapanır. Kişilerin altındaki çubukla her birinin sesini ayrı ayarlayabilirsin.</p>
   </div>
 </div>
@@ -83,7 +101,7 @@
 const $ = (id) => document.getElementById(id);
 const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
 
-let ws, myId = null, myName, stream, stopMyLevel;
+let ws, myId = null, myName, stream, rawStream, stopMyLevel, mic = null, workletReady = false;
 let leaving = false;
 let muted = false, deafened = false, micWasOnBeforeDeafen = true;
 const users = new Map(); // id -> {name, muted, deafened, pc, audio, speaking, chain, stopLevel}
@@ -93,6 +111,9 @@ let audioCtx;
 const safeGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const safeSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 let echoOn = safeGet("echo") !== "0", noiseOn = safeGet("noise") !== "0";
+let autoOn = safeGet("auto") !== "0";
+let manualThr = parseInt(safeGet("thr"), 10);
+if (isNaN(manualThr)) manualThr = -50;
 const audioOpts = () => ({ echoCancellation: echoOn, noiseSuppression: noiseOn, autoGainControl: true });
 
 $("name").value = safeGet("name") || "";
@@ -106,7 +127,26 @@ $("echosw").checked = echoOn;
 $("noisesw").onchange = () => { noiseOn = $("noisesw").checked; safeSet("noise", noiseOn ? "1" : "0"); restartMic(); };
 $("echosw").onchange = () => { echoOn = $("echosw").checked; safeSet("echo", echoOn ? "1" : "0"); restartMic(); };
 // Yeni ses işleme ayarıyla aynı mikrofonu yeniden başlat (konuşma kesilmez)
-function restartMic() { switchMic(stream.getAudioTracks()[0].getSettings().deviceId); }
+function restartMic() { switchMic(rawStream.getAudioTracks()[0].getSettings().deviceId); }
+
+// Giriş hassasiyeti: otomatik ya da elle (dB)
+$("autosw").checked = autoOn;
+$("thr").value = manualThr;
+$("thr").disabled = autoOn;
+$("thrval").textContent = autoOn ? "Otomatik" : manualThr + " dB";
+$("autosw").onchange = () => {
+  autoOn = $("autosw").checked;
+  safeSet("auto", autoOn ? "1" : "0");
+  $("thr").disabled = autoOn;
+  if (!autoOn) $("thr").value = manualThr;
+  sendGate();
+};
+$("thr").oninput = () => {
+  manualThr = parseInt($("thr").value, 10);
+  safeSet("thr", String(manualThr));
+  $("thrval").textContent = manualThr + " dB";
+  sendGate();
+};
 $("micarrow").onclick =(e) => { e.stopPropagation(); toggleMenu("mic"); };
 $("outarrow").onclick = (e) => { e.stopPropagation(); toggleMenu("out"); };
 document.addEventListener("click", closeMenus);
@@ -117,13 +157,15 @@ async function join() {
   if (!myName) return ($("err").textContent = "Bir isim yaz.");
   safeSet("name", myName);
   $("err").textContent = "";
+  let raw;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: audioOpts() });
+    raw = await navigator.mediaDevices.getUserMedia({ audio: audioOpts() });
   } catch {
     return ($("err").textContent = "Mikrofon izni gerekli (HTTPS veya localhost olmalı).");
   }
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  stopMyLevel = watchLevel(stream, (s) => setSpeaking("me", s));
+  audioCtx.resume && audioCtx.resume().catch(() => {});
+  await setupMic(raw);
   $("err").textContent = "Bağlanıyor… (sunucu uyuyorsa 30-50 sn sürebilir)";
   connect();
 }
@@ -160,7 +202,7 @@ const sendWS = (m) => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 async function onMessage(m) {
   if (m.type === "full") {
     leaving = true;
-    stream.getTracks().forEach((t) => t.stop());
+    rawStream.getTracks().forEach((t) => t.stop());
     $("err").textContent = "Oda dolu.";
     ws.close();
     return;
@@ -306,7 +348,7 @@ async function toggleMenu(kind) {
       );
     } catch {}
     if (!devs.length) note("Cihaz bulunamadı.");
-    const current = kind === "mic" ? stream.getAudioTracks()[0].getSettings().deviceId : outId;
+    const current = kind === "mic" ? rawStream.getAudioTracks()[0].getSettings().deviceId : outId;
     devs.forEach((d, i) => {
       const b = document.createElement("button");
       const label = d.label || (kind === "mic" ? "Mikrofon " : "Çıkış ") + (i + 1);
@@ -334,22 +376,116 @@ function setOutput(id) {
   });
 }
 
+// ---------- Mikrofon işleme: sessizlik kapısı (giriş hassasiyeti) ----------
+// Ses işleme AudioWorklet'te çalışır; sekme arka plandayken de kesintisiz çalışır.
+const GATE_CODE = `
+class Gate extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.auto = true; this.thr = -50; this.floor = -60; this.ms = 0; this.gain = 1;
+    this.t = 0; this.lastLoud = -1e9; this.frames = 0; this.open = true;
+    this.port.onmessage = (e) => Object.assign(this, e.data);
+  }
+  process(inputs, outputs) {
+    const inp = inputs[0], out = outputs[0];
+    if (!inp || !inp[0]) return true;
+    const x = inp[0], n = x.length, dt = n / sampleRate;
+    let s = 0;
+    for (let i = 0; i < n; i++) s += x[i] * x[i];
+    this.ms += (s / n - this.ms) * 0.12;
+    const db = 10 * Math.log10(this.ms + 1e-12);
+    if (db < this.floor) this.floor = Math.max(-80, db);
+    else this.floor += (db - this.floor) * 0.02 * dt;
+    const autoThr = Math.min(-35, Math.max(-75, this.floor + 10));
+    const thr = this.auto ? autoThr : this.thr;
+    this.t += dt;
+    if (db > thr) this.lastLoud = this.t;
+    const open = this.t - this.lastLoud < 0.3;
+    this.gain += ((open ? 1 : 0) - this.gain) * 0.15;
+    for (let c = 0; c < out.length; c++) {
+      const o = out[c], src = inp[c] || x;
+      for (let i = 0; i < n; i++) o[i] = src[i] * this.gain;
+    }
+    this.frames += n;
+    if (this.frames >= sampleRate * 0.05) {
+      this.frames = 0;
+      this.port.postMessage({ db, thr, open });
+    }
+    return true;
+  }
+}
+registerProcessor("gate", Gate);
+`;
+
+const METER_MIN = -90, METER_MAX = -10;
+let lastOpen = null;
+
+async function setupMic(raw) {
+  rawStream = raw;
+  if (!workletReady && audioCtx.audioWorklet) {
+    try {
+      const url = URL.createObjectURL(new Blob([GATE_CODE], { type: "application/javascript" }));
+      await audioCtx.audioWorklet.addModule(url);
+      workletReady = true;
+    } catch (e) { console.warn("Hassasiyet kapısı yüklenemedi", e); }
+  }
+  const src = audioCtx.createMediaStreamSource(raw);
+  const dest = audioCtx.createMediaStreamDestination();
+  let node = null;
+  if (workletReady) {
+    node = new AudioWorkletNode(audioCtx, "gate", {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+      channelCount: 1, channelCountMode: "explicit",
+    });
+    node.port.onmessage = (e) => onGate(e.data);
+    src.connect(node);
+    node.connect(dest);
+  } else {
+    src.connect(dest);
+    $("sens").style.display = "none";
+    stopMyLevel && stopMyLevel();
+    stopMyLevel = watchLevel(dest.stream, (s) => setSpeaking("me", s));
+  }
+  mic = { src, node, dest };
+  stream = dest.stream;
+  sendGate();
+}
+
+function teardownMic(m, raw) {
+  try { m.src.disconnect(); m.node && m.node.disconnect(); } catch {}
+  raw.getTracks().forEach((t) => t.stop());
+}
+
+function sendGate() {
+  mic && mic.node && mic.node.port.postMessage({ auto: autoOn, thr: manualThr });
+}
+
+function onGate({ db, thr, open }) {
+  const pct = (v) => Math.max(0, Math.min(100, ((v - METER_MIN) / (METER_MAX - METER_MIN)) * 100));
+  $("meterfill").style.width = pct(db) + "%";
+  $("meterfill").className = "fill" + (open ? " open" : "");
+  if (autoOn) {
+    $("thr").value = Math.round(thr);
+    $("thrval").textContent = "Otomatik (" + Math.round(thr) + " dB)";
+  }
+  if (open !== lastOpen) { lastOpen = open; setSpeaking("me", open); }
+}
+
 async function switchMic(deviceId) {
   try {
     const opts = audioOpts();
     if (deviceId) opts.deviceId = { exact: deviceId };
     const next = await navigator.mediaDevices.getUserMedia({ audio: opts });
-    const track = next.getAudioTracks()[0];
+    const oldMic = mic, oldRaw = rawStream;
+    await setupMic(next);
+    const track = stream.getAudioTracks()[0];
     track.enabled = !muted;
     for (const [id, u] of users) {
       if (id === "me" || !u.pc) continue;
       const sender = u.pc.getSenders().find((s) => s.track && s.track.kind === "audio");
       sender && (await sender.replaceTrack(track));
     }
-    stream.getTracks().forEach((t) => t.stop());
-    stopMyLevel && stopMyLevel();
-    stream = next;
-    stopMyLevel = watchLevel(stream, (s) => setSpeaking("me", s));
+    teardownMic(oldMic, oldRaw);
   } catch {
     showStatus("Bu mikrofona geçilemedi.");
     setTimeout(() => showStatus(""), 3000);
