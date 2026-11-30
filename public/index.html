@@ -70,7 +70,6 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
-const AUDIO_OPTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 
 let ws, myId = null, myName, stream, stopMyLevel;
 let leaving = false;
@@ -81,6 +80,8 @@ let audioCtx;
 
 const safeGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const safeSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+let echoOn = safeGet("echo") !== "0", noiseOn = safeGet("noise") !== "0";
+const audioOpts = () => ({ echoCancellation: echoOn, noiseSuppression: noiseOn, autoGainControl: true });
 
 $("name").value = safeGet("name") || "";
 $("name").addEventListener("keydown", (e) => e.key === "Enter" && $("join").click());
@@ -99,7 +100,7 @@ async function join() {
   safeSet("name", myName);
   $("err").textContent = "";
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_OPTS });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioOpts() });
   } catch {
     return ($("err").textContent = "Mikrofon izni gerekli (HTTPS veya localhost olmalı).");
   }
@@ -302,6 +303,27 @@ async function toggleMenu(kind) {
       menu.append(b);
     });
   }
+  if (kind === "mic") {
+    const t2 = document.createElement("div");
+    t2.className = "title";
+    t2.textContent = "Ses işleme";
+    menu.append(t2);
+    const addToggle = (label, get, set) => {
+      const b = document.createElement("button");
+      const paint = () => { b.textContent = (get() ? "✓ " : "✗ ") + label + (get() ? " açık" : " kapalı"); b.className = get() ? "sel" : ""; };
+      paint();
+      b.onclick = (e) => {
+        e.stopPropagation(); // liste açık kalsın
+        set(!get());
+        paint();
+        const cur = stream.getAudioTracks()[0].getSettings().deviceId;
+        switchMic(cur); // yeni ayarla mikrofonu yeniden başlat
+      };
+      menu.append(b);
+    };
+    addToggle("Gürültü engelleme", () => noiseOn, (v) => { noiseOn = v; safeSet("noise", v ? "1" : "0"); });
+    addToggle("Yankı engelleme", () => echoOn, (v) => { echoOn = v; safeSet("echo", v ? "1" : "0"); });
+  }
   menu.classList.add("open");
 }
 
@@ -317,7 +339,9 @@ function setOutput(id) {
 
 async function switchMic(deviceId) {
   try {
-    const next = await navigator.mediaDevices.getUserMedia({ audio: { ...AUDIO_OPTS, deviceId: { exact: deviceId } } });
+    const opts = audioOpts();
+    if (deviceId) opts.deviceId = { exact: deviceId };
+    const next = await navigator.mediaDevices.getUserMedia({ audio: opts });
     const track = next.getAudioTracks()[0];
     track.enabled = !muted;
     for (const [id, u] of users) {
