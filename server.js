@@ -10,6 +10,11 @@ const MAX_USERS = 10;
 const INDEX = path.join(__dirname, "public", "index.html");
 
 const server = http.createServer((req, res) => {
+  // Uyku önleyici (UptimeRobot vb.) bu adrese istek atabilir
+  if (req.url === "/health") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    return res.end("ok");
+  }
   fs.readFile(INDEX, (err, data) => {
     if (err) {
       res.writeHead(500);
