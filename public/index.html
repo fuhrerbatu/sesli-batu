@@ -61,6 +61,11 @@
   .controls { flex-wrap:wrap; }
   #share { flex:1 0 100%; background:#404249; }
   #share.on { background:var(--green); }
+  #sharechoice { display:none; flex:1 0 100%; align-items:center; flex-wrap:wrap; gap:8px; background:#111214; padding:10px 12px; border-radius:10px; font-size:14px; }
+  #sharechoice.show { display:flex; }
+  #sharechoice span { flex:1 1 100%; }
+  #sharechoice button { flex:1; padding:9px 10px; font-size:14px; background:#404249; }
+  #sharechoice button.go { background:var(--accent); }
   .card { transition:width .15s; }
   .card.wide { width:min(1180px, 96vw); }
   .card.wide ul { grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); }
@@ -98,6 +103,12 @@
       <div class="split"><button id="mic" class="main">🎤 Mikrofon</button><button id="micarrow" class="arrow" title="Mikrofon seç">▾</button></div>
       <div class="split"><button id="deaf" class="main">🎧 Kulaklık</button><button id="outarrow" class="arrow" title="Kulaklık seç">▾</button></div>
       <button id="leave">Çık</button>
+      <div id="sharechoice">
+        <span>Ekran paylaşılırken ses de paylaşılsın mı?</span>
+        <button class="go" data-audio="1">🔊 Sesle paylaş</button>
+        <button data-audio="0">🔇 Sessiz paylaş</button>
+        <button data-audio="x">Vazgeç</button>
+      </div>
       <button id="share" title="Ekranını odadakilerle paylaş">🖥️ Ekran paylaş</button>
     </div>
     <div class="switches">
@@ -143,7 +154,13 @@ $("join").onclick = join;
 $("mic").onclick = () => { if (deafened) return; setMuted(!muted); };
 $("deaf").onclick = () => setDeafened(!deafened);
 $("leave").onclick = () => { leaving = true; location.reload(); };
-$("share").onclick = () => (sharing ? stopShare() : startShare());
+$("share").onclick = () => (sharing ? stopShare() : $("sharechoice").classList.toggle("show"));
+document.querySelectorAll("#sharechoice button").forEach((b) => {
+  b.onclick = () => {
+    $("sharechoice").classList.remove("show");
+    if (b.dataset.audio !== "x") startShare(b.dataset.audio === "1");
+  };
+});
 if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) $("share").style.display = "none";
 $("noisesw").checked = noiseOn;
 $("echosw").checked = echoOn;
@@ -263,7 +280,12 @@ function addPeer(p) {
   applySink(audio);
   const vol = parseFloat(safeGet("vol:" + p.name));
   audio.volume = isNaN(vol) ? 1 : Math.min(1, Math.max(0, vol));
-  users.set(p.id, { name: p.name, muted: !!p.muted, deafened: !!p.deafened, sharing: !!p.sharing, videoStream: null, vsender: null, pc: null, audio, chain: Promise.resolve() });
+  const saudio = new Audio(); // ekran sesi
+  saudio.autoplay = true;
+  saudio.muted = deafened;
+  saudio.volume = audio.volume;
+  applySink(saudio);
+  users.set(p.id, { name: p.name, muted: !!p.muted, deafened: !!p.deafened, sharing: !!p.sharing, videoStream: null, vsender: null, asender: null, pc: null, audio, saudio, chain: Promise.resolve() });
 }
 
 function dropPeer(id) {
@@ -273,6 +295,7 @@ function dropPeer(id) {
   u.pc && u.pc.close();
   u.stopLevel && u.stopLevel();
   u.audio.srcObject = null;
+  u.saudio.srcObject = null;
   users.delete(id);
 }
 
@@ -284,13 +307,23 @@ function makePC(id) {
   // Video hattı her bağlantıda hazır durur (başta boş görüntü); paylaşım başlayınca
   // replaceTrack ile ekran bu hatta takılır, yeniden pazarlık gerekmez.
   const bv = blankVideo();
-  if (bv) u.vsender = pc.addTrack(screen ? screen.getVideoTracks()[0] : bv.track, screen || bv.stream);
+  if (bv) {
+    const out = screen || bv.stream;
+    u.vsender = pc.addTrack(screen ? screen.getVideoTracks()[0] : bv.track, out);
+    u.asender = pc.addTrack((screen && screen.getAudioTracks()[0]) || bv.atrack, out);
+  }
   pc.onconnectionstatechange = () => pc.connectionState === "connected" && tuneVideo();
   pc.onicecandidate = (e) => e.candidate && sendWS({ type: "signal", to: id, data: { candidate: e.candidate } });
   pc.ontrack = (e) => {
     if (e.track.kind === "video") {
       u.videoStream = new MediaStream([e.track]);
       render();
+      return;
+    }
+    // Ekran sesi, görüntüyle aynı akışta gelir; mikrofon sesi tek başına bir akıştır
+    if (e.streams[0] && e.streams[0].getVideoTracks().length) {
+      u.saudio.srcObject = new MediaStream([e.track]);
+      u.saudio.play().catch(() => {});
       return;
     }
     u.audio.srcObject = e.streams[0];
@@ -336,7 +369,7 @@ function setMuted(v) {
 
 function setDeafened(v) {
   deafened = v;
-  for (const [id, u] of users) if (id !== "me") u.audio.muted = deafened;
+  for (const [id, u] of users) if (id !== "me") u.audio.muted = u.saudio.muted = deafened;
   if (deafened) { micWasOnBeforeDeafen = !muted; setMuted(true); }
   else if (micWasOnBeforeDeafen) setMuted(false);
   pushState();
@@ -359,28 +392,41 @@ function blankVideo() {
       g.fillStyle = "#000";
       g.fillRect(0, 0, 16, 16);
       const s = c.captureStream(1);
-      blank = { stream: s, track: s.getVideoTracks()[0] };
+      // Sessiz ses hattı: ekran sesi başlayınca bu hatta takılır
+      const atrack = audioCtx.createMediaStreamDestination().stream.getAudioTracks()[0];
+      s.addTrack(atrack);
+      blank = { stream: s, track: s.getVideoTracks()[0], atrack };
     } catch { return null; }
   }
   return blank;
 }
 
-async function startShare() {
+async function startShare(withAudio) {
   if (sharing) return;
   let ds;
   try {
     ds = await navigator.mediaDevices.getDisplayMedia({
       video: { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 30 } },
-      audio: false,
+      // Oyun/müzik sesi için ses işlemeyi kapat; sitenin kendi sesini yakalamasın (destekleyen tarayıcıda)
+      audio: withAudio
+        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: true, restrictOwnAudio: true }
+        : false,
     });
   } catch { return; } // kullanıcı vazgeçti
   const vt = ds.getVideoTracks()[0];
   if (!vt) return;
+  const at = ds.getAudioTracks()[0] || null;
   screen = ds;
   sharing = true;
   vt.addEventListener("ended", stopShare); // tarayıcının "paylaşımı durdur" çubuğu
   for (const [id, u] of users) {
-    if (id !== "me" && u.vsender) u.vsender.replaceTrack(vt).catch(() => {});
+    if (id === "me") continue;
+    u.vsender && u.vsender.replaceTrack(vt).catch(() => {});
+    at && u.asender && u.asender.replaceTrack(at).catch(() => {});
+  }
+  if (withAudio && !at) {
+    showStatus("Ses paylaşılamadı: açılan pencerede \"Sistem sesini / sekme sesini paylaş\" kutusunu işaretlemelisin (tüm ekran ya da sekme seçilmeli).");
+    setTimeout(() => showStatus(""), 9000);
   }
   tuneVideo();
   pushState();
@@ -393,7 +439,9 @@ function stopShare() {
   screen = null;
   const bv = blankVideo();
   for (const [id, u] of users) {
-    if (id !== "me" && u.vsender) u.vsender.replaceTrack(bv ? bv.track : null).catch(() => {});
+    if (id === "me") continue;
+    u.vsender && u.vsender.replaceTrack(bv ? bv.track : null).catch(() => {});
+    u.asender && u.asender.replaceTrack(bv ? bv.atrack : null).catch(() => {});
   }
   s && s.getTracks().forEach((t) => t.stop());
   pushState();
@@ -514,10 +562,13 @@ function setOutput(id) {
   outId = id;
   safeSet("out", id);
   if (!canSink) return;
-  for (const [uid, u] of users) if (uid !== "me") u.audio.setSinkId(id).catch(() => {
-    showStatus("Bu kulaklığa geçilemedi.");
-    setTimeout(() => showStatus(""), 3000);
-  });
+  for (const [uid, u] of users) if (uid !== "me") {
+    u.saudio.setSinkId(id).catch(() => {});
+    u.audio.setSinkId(id).catch(() => {
+      showStatus("Bu kulaklığa geçilemedi.");
+      setTimeout(() => showStatus(""), 3000);
+    });
+  }
 }
 
 // ---------- Mikrofon işleme: sessizlik kapısı (giriş hassasiyeti) ----------
@@ -678,7 +729,7 @@ function makeRow(id, u) {
     sl.type = "range"; sl.min = 0; sl.max = 100; sl.className = "vol";
     sl.value = Math.round(u.audio.volume * 100);
     sl.title = "Ses seviyesi";
-    sl.oninput = () => { u.audio.volume = sl.value / 100; safeSet("vol:" + u.name, u.audio.volume); };
+    sl.oninput = () => { u.audio.volume = u.saudio.volume = sl.value / 100; safeSet("vol:" + u.name, u.audio.volume); };
     mid.append(sl);
   }
   const ic = document.createElement("div");
