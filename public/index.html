@@ -104,12 +104,14 @@
       <div class="split"><button id="deaf" class="main">🎧 Kulaklık</button><button id="outarrow" class="arrow" title="Kulaklık seç">▾</button></div>
       <button id="leave">Çık</button>
       <div id="sharechoice">
-        <span>Ekran paylaşılırken ses de paylaşılsın mı?</span>
-        <button class="go" data-audio="1">🔊 Sesle paylaş</button>
-        <button data-audio="0">🔇 Sessiz paylaş</button>
-        <button data-audio="x">Vazgeç</button>
+        <span id="sharetitle">Ne paylaşmak istersin? (Ekran paylaşırken ses de paylaşılsın mı?)</span>
+        <button class="go scr" data-mode="screen-audio">🔊 Ekran + ses</button>
+        <button class="scr" data-mode="screen">🔇 Ekran (sessiz)</button>
+        <button data-mode="back">📷 Arka kamera</button>
+        <button data-mode="front">🤳 Ön kamera</button>
+        <button data-mode="x">Vazgeç</button>
       </div>
-      <button id="share" title="Ekranını odadakilerle paylaş">🖥️ Ekran paylaş</button>
+      <button id="share" title="Ekranını ya da kameranı odadakilerle paylaş">📺 Ekran / kamera paylaş</button>
     </div>
     <div class="switches">
       <label class="sw"><input type="checkbox" id="noisesw"><span class="track"></span>Gürültü engelleme</label>
@@ -158,11 +160,14 @@ $("share").onclick = () => (sharing ? stopShare() : $("sharechoice").classList.t
 document.querySelectorAll("#sharechoice button").forEach((b) => {
   b.onclick = () => {
     $("sharechoice").classList.remove("show");
-    if (b.dataset.audio !== "x") startShare(b.dataset.audio === "1");
+    if (b.dataset.mode !== "x") startShare(b.dataset.mode);
   };
 });
-if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) $("share").style.display = "none";
-$("noisesw").checked = noiseOn;
+// Telefon tarayıcıları ekran yakalamayı desteklemez: sadece kamera seçenekleri kalsın
+if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) {
+  document.querySelectorAll("#sharechoice .scr").forEach((b) => (b.style.display = "none"));
+  $("sharetitle").textContent = "Bu cihaz ekran paylaşamıyor; kamerayı paylaşabilirsin:";
+}$("noisesw").checked = noiseOn;
 $("echosw").checked = echoOn;
 $("noisesw").onchange = () => { noiseOn = $("noisesw").checked; safeSet("noise", noiseOn ? "1" : "0"); restartMic(); };
 $("echosw").onchange = () => { echoOn = $("echosw").checked; safeSet("echo", echoOn ? "1" : "0"); restartMic(); };
@@ -401,18 +406,34 @@ function blankVideo() {
   return blank;
 }
 
-async function startShare(withAudio) {
+// mode: "screen-audio" | "screen" | "back" (arka kamera) | "front" (ön kamera)
+async function startShare(mode) {
   if (sharing) return;
+  const withAudio = mode === "screen-audio";
+  const isCam = mode === "back" || mode === "front";
   let ds;
   try {
-    ds = await navigator.mediaDevices.getDisplayMedia({
-      video: { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 30 } },
-      // Oyun/müzik sesi için ses işlemeyi kapat; sitenin kendi sesini yakalamasın (destekleyen tarayıcıda)
-      audio: withAudio
-        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: true, restrictOwnAudio: true }
-        : false,
-    });
-  } catch { return; } // kullanıcı vazgeçti
+    if (isCam) {
+      ds = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: mode === "back" ? "environment" : "user" }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { max: 30 } },
+        audio: false,
+      });
+    } else {
+      ds = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 30 } },
+        // Oyun/müzik sesi için ses işlemeyi kapat; sitenin kendi sesini yakalamasın (destekleyen tarayıcıda)
+        audio: withAudio
+          ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: true, restrictOwnAudio: true }
+          : false,
+      });
+    }
+  } catch {
+    if (isCam) {
+      showStatus("Kamera açılamadı (izin vermen gerekiyor).");
+      setTimeout(() => showStatus(""), 5000);
+    }
+    return; // ekranda kullanıcı vazgeçti
+  }
   const vt = ds.getVideoTracks()[0];
   if (!vt) return;
   const at = ds.getAudioTracks()[0] || null;
@@ -493,7 +514,7 @@ function renderStage() {
     let t = tiles.get(id);
     if (!t) { t = makeTile(id); tiles.set(id, t); $("grid").append(t.el); }
     if (t.video.srcObject !== u.videoStream) { t.video.srcObject = u.videoStream; t.video.play().catch(() => {}); }
-    t.label.textContent = "🖥️ " + u.name;
+    t.label.textContent = "📺 " + u.name;
     t.el.classList.toggle("focused", focusId === id);
     t.el.title = focusId === id ? "Küçültmek için tıkla" : "Odaklanmak için tıkla";
   }
@@ -501,7 +522,7 @@ function renderStage() {
   $("grid").classList.toggle("focus", !!focusId);
   $("stage").classList.toggle("on", tiles.size > 0);
   document.querySelector(".card").classList.toggle("wide", tiles.size > 0);
-  $("share").textContent = sharing ? "⏹️ Paylaşımı durdur" : "🖥️ Ekran paylaş";
+  $("share").textContent = sharing ? "⏹️ Paylaşımı durdur" : "📺 Ekran / kamera paylaş";
   $("share").classList.toggle("on", sharing);
 }
 
@@ -744,7 +765,7 @@ function render() {
     let li = rows.get(id);
     if (!li) { li = makeRow(id, u); rows.set(id, li); $("users").append(li); }
     li.className = u.speaking ? "speaking" : "";
-    li.querySelector(".icons").textContent = (u.sharing ? "🖥️ " : "") + (u.muted ? "🔇" : "") + (u.deafened ? " 🎧❌" : "");
+    li.querySelector(".icons").textContent = (u.sharing ? "📺 " : "") + (u.muted ? "🔇" : "") + (u.deafened ? " 🎧❌" : "");
   }
   renderStage();
   $("mic").parentElement.classList.toggle("off", muted);
