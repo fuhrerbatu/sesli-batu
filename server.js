@@ -48,9 +48,9 @@ wss.on("connection", (ws) => {
       const name = String(m.name || "").trim().slice(0, 20) || "Misafir";
       myId = String(nextId++);
       const peers = [...clients].map(([id, c]) => ({
-        id, name: c.name, muted: c.muted, deafened: c.deafened,
+        id, name: c.name, muted: c.muted, deafened: c.deafened, sharing: c.sharing,
       }));
-      clients.set(myId, { ws, name, muted: false, deafened: false });
+      clients.set(myId, { ws, name, muted: false, deafened: false, sharing: false });
       send(ws, { type: "welcome", id: myId, peers });
       broadcast({ type: "peer-joined", id: myId, name }, myId);
     } else if (myId === null) {
@@ -62,7 +62,8 @@ wss.on("connection", (ws) => {
       const c = clients.get(myId);
       c.muted = !!m.muted;
       c.deafened = !!m.deafened;
-      broadcast({ type: "state", id: myId, muted: c.muted, deafened: c.deafened }, myId);
+      c.sharing = !!m.sharing;
+      broadcast({ type: "state", id: myId, muted: c.muted, deafened: c.deafened, sharing: c.sharing }, myId);
     }
   });
 
