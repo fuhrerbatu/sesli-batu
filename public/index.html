@@ -213,23 +213,73 @@ async function join() {
   await setupMic(raw);
   $("err").textContent = "Bağlanıyor… (sunucu uyuyorsa 30-50 sn sürebilir)";
   connect();
+  keepAwake();
+  if ("mediaSession" in navigator) {
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: "Sesli Oda", artist: "Arkadaş Sesli" });
+      navigator.mediaSession.playbackState = "playing";
+    } catch {}
+  }
 }
 
 // ---------- Bağlantı + otomatik yeniden bağlanma ----------
+let reconnectTimer = null;
+
 function connect() {
-  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host);
-  ws.onopen = () => ws.send(JSON.stringify({ type: "join", name: myName }));
-  ws.onmessage = (e) => onMessage(JSON.parse(e.data));
-  ws.onclose = () => {
-    if (leaving) return;
-    const wasIn = myId !== null;
-    myId = null;
-    if (wasIn) cleanupPeers();
-    showStatus("Bağlantı koptu, yeniden bağlanıyor…");
-    $("err").textContent = "Bağlanıyor…";
-    setTimeout(connect, 2000);
-  };
+  const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host);
+  ws = sock;
+  sock.onopen = () => sock.send(JSON.stringify({ type: "join", name: myName }));
+  sock.onmessage = (e) => onMessage(JSON.parse(e.data));
+  sock.onclose = () => sock === ws && wsLost();
 }
+
+function wsLost() {
+  if (leaving || reconnectTimer) return;
+  const wasIn = myId !== null;
+  myId = null;
+  if (wasIn) cleanupPeers();
+  showStatus("Bağlantı koptu, yeniden bağlanıyor…");
+  $("err").textContent = "Bağlanıyor…";
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, 2000);
+}
+
+// Bağlantıyı bilerek kopar ve baştan katıl (telefon uykudan dönünce, ölü bağlantıda)
+function forceRejoin() {
+  if (leaving) return;
+  const old = ws;
+  if (old) { old.onclose = null; try { old.close(); } catch {} }
+  wsLost();
+}
+
+// ---------- Telefon: ekran kapanınca / uygulamadan dönünce toparlan ----------
+let wakeLock = null, pongTimer = null;
+async function keepAwake() {
+  try {
+    if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+    wakeLock = await navigator.wakeLock.request("screen"); // ekran kendiliğinden kapanmasın
+    wakeLock.addEventListener("release", () => (wakeLock = null));
+  } catch {}
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || leaving || !myName || !stream) return;
+  keepAwake();
+  if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+  // Sistem mikrofonu kapattıysa yeniden aç
+  const t = rawStream && rawStream.getAudioTracks()[0];
+  if (t && t.readyState !== "live") restartMic();
+  // Sunucu bağlantısı canlı mı? Cevap gelmezse baştan katıl
+  if (ws && ws.readyState === 1) {
+    sendWS({ type: "ping" });
+    clearTimeout(pongTimer);
+    pongTimer = setTimeout(forceRejoin, 3000);
+  }
+  // Kişilerle ses bağlantısı koptuysa baştan katıl
+  setTimeout(() => {
+    const dead = [...users].some(([id, u]) => id !== "me" && u.pc && ["failed", "closed"].includes(u.pc.connectionState));
+    if (dead) forceRejoin();
+  }, 2500);
+});
 
 function showStatus(text) {
   const s = $("status");
@@ -245,6 +295,7 @@ function cleanupPeers() {
 const sendWS = (m) => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 async function onMessage(m) {
+  if (m.type === "pong") { clearTimeout(pongTimer); return; }
   if (m.type === "full") {
     leaving = true;
     rawStream.getTracks().forEach((t) => t.stop());

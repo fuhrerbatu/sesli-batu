@@ -42,6 +42,7 @@ wss.on("connection", (ws) => {
   ws.on("message", (raw) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
+    if (m.type === "ping") return send(ws, { type: "pong" }); // istemci "bağlantı canlı mı" diye sorar
 
     if (m.type === "join" && myId === null) {
       if (clients.size >= MAX_USERS) return send(ws, { type: "full" });
