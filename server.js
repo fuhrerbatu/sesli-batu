@@ -4,6 +4,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { WebSocketServer } = require("ws");
+const { version } = require("./package.json");
 
 const PORT = process.env.PORT || 3000;
 const MAX_USERS = 10;
@@ -21,7 +22,8 @@ const server = http.createServer((req, res) => {
       return res.end("index.html bulunamadi");
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(data);
+    // Sürüm numarası package.json'dan gelir, sayfanın köşesinde görünür
+    res.end(data.toString().replace("__VERSION__", "v" + version));
   });
 });
 

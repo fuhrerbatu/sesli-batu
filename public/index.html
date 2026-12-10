@@ -58,6 +58,7 @@
   .sens-foot { display:flex; justify-content:space-between; gap:8px; color:var(--muted); font-size:12px; }
   .sens-foot #thrval { color:var(--text); }
   .hint { color:var(--muted); font-size:13px; margin-top:14px; }
+  #ver { position:fixed; right:10px; bottom:6px; font-size:11px; color:var(--muted); opacity:.7; pointer-events:none; }
   .controls { flex-wrap:wrap; }
   #share { flex:1 0 100%; background:#404249; }
   #share.on { background:var(--green); }
@@ -84,6 +85,7 @@
 </style>
 </head>
 <body>
+<div id="ver">__VERSION__</div>
 <div class="card">
   <div id="login">
     <h1>🎧 Arkadaş Sesli</h1>
